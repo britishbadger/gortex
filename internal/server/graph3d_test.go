@@ -46,8 +46,8 @@ func TestGraph3DSnapshotCacheAndFilters(t *testing.T) {
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			var snap graph3DSnapshot
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &snap))
-			require.Equal(t, 4, snap.TotalNodes)
-			require.Equal(t, 4, snap.TotalEdges)
+			require.Equal(t, 3, snap.TotalNodes)
+			require.Equal(t, 3, snap.TotalEdges)
 			require.Len(t, snap.Nodes, 2)
 			require.Equal(t, graphPreviewNode{ID: "a", Name: "A", Kind: graph.KindFunction, Repo: "one/app", File: "a.go", Line: 10, Degree: 3}, snap.Nodes[0])
 			require.Equal(t, "two/app", snap.Strata.Groups[1].Repo)
@@ -74,6 +74,10 @@ func TestGraph3DSnapshotCacheAndFilters(t *testing.T) {
 			require.Equal(t, [3]int{}, subset.Galaxies.Groups[0].Origin)
 			require.Equal(t, [3]int{}, subset.City.Groups[0].Origin)
 
+			// Expire the entry so a mutation makes it stale despite the TTL.
+			oldTTL := graphPreviewTTL
+			graphPreviewTTL = 0
+			defer func() { graphPreviewTTL = oldTTL }()
 			store.AddNode(&graph.Node{ID: "c", Kind: graph.KindFunction, RepoPrefix: "one/app"})
 			h.graphPreview.build <- struct{}{}
 			stale := get(path, etag)

@@ -117,7 +117,9 @@ func TestHTTPBrowserOriginBlocksToolCalls(t *testing.T) {
 
 				for _, bc := range localBrowserContexts {
 					rec := serve(http.MethodGet, "/v1/graph", "", bc)
-					require.Equal(t, http.StatusOK, rec.Code, "GET /v1/graph %s: %s", bc.name, rec.Body.String())
+					// The route answers local browsers; unscoped dumps are now
+					// refused by policy (400), not by origin (403).
+					require.Equal(t, http.StatusBadRequest, rec.Code, "GET /v1/graph %s: %s", bc.name, rec.Body.String())
 					require.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
 					if surface == "eval-server" && bc.fetchMode != "navigate" {
 						rec := serve(http.MethodPost, "/v1/augment", `{"pattern":"main"}`, bc)

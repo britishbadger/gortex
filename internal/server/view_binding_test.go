@@ -170,7 +170,7 @@ func TestEveryDirectStoreReadHoldsTheBaseCorpus(t *testing.T) {
 	}{
 		{"health", "/v1/health", nil},
 		{"stats", "/v1/stats", nil},
-		{"graph", "/v1/graph", nil},
+		{"graph filtered by repo", "/v1/graph?repo=repo", nil},
 		{"graph filtered by repo", "/v1/graph?repo=repo", nil},
 		{"subgraph", "/v1/subgraph?id=repo%3A%3Aa.go%3A%3AFoo&depth=2", nil},
 		{"repos", "/v1/repos", nil},
@@ -216,7 +216,7 @@ func TestGraphDumpHoldsThePinAcrossBothWholeStoreScans(t *testing.T) {
 	done := make(chan int, 1)
 	go func() {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/graph", nil))
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/graph?repo=repo", nil))
 		done <- rec.Code
 	}()
 
@@ -266,7 +266,7 @@ func TestCWDBoundCallerIsToldTheBaseCorpusAnswered(t *testing.T) {
 	}{
 		{"health", "/v1/health", []any{"graph.syntax"}, nil},
 		{"stats", "/v1/stats", []any{"graph.syntax"}, nil},
-		{"graph", "/v1/graph", []any{"graph.syntax", "graph.resolution.local"}, nil},
+		{"graph filtered by repo", "/v1/graph?repo=repo", []any{"graph.syntax", "graph.resolution.local"}, nil},
 		{"subgraph", "/v1/subgraph?id=repo%3A%3Aa.go%3A%3AFoo",
 			[]any{"graph.syntax", "graph.resolution.local", "graph.incoming_edges"}, nil},
 		{"repos", "/v1/repos", []any{"graph.syntax"}, nil},
@@ -326,7 +326,7 @@ func TestAnUnboundReadStaysByteIdentical(t *testing.T) {
 	leases := graphview.NewLeaseManager()
 	h := viewBindingHandler(t, seededGraph(t), leases, withCaveatAnalyze)
 	for _, target := range []string{
-		"/v1/health", "/v1/stats", "/v1/graph",
+		"/v1/health", "/v1/stats", "/v1/graph?repo=repo",
 		"/v1/subgraph?id=repo%3A%3Aa.go%3A%3AFoo", "/v1/repos",
 		"/v1/workspaces/ws/repos", "/v1/dashboard", "/v1/caveats",
 	} {
@@ -456,7 +456,6 @@ func TestAPanicMidResponseDoesNotLeakTheBaseCorpusPin(t *testing.T) {
 	}{
 		{"health", "/v1/health", nil},
 		{"stats", "/v1/stats", nil},
-		{"graph", "/v1/graph", nil},
 		{"graph filtered by repo", "/v1/graph?repo=repo", nil},
 		{"subgraph", "/v1/subgraph?id=repo%3A%3Aa.go%3A%3AFoo", nil},
 		{"repos", "/v1/repos", nil},

@@ -46,11 +46,12 @@ func TestConstellationCacheAndScope(t *testing.T) {
 			var result constellationSnapshot
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
 			require.Len(t, result.Nodes, 2)
-			require.Equal(t, 3, result.TotalNodes)
+			// File nodes are display chrome: excluded at the source read.
+			require.Equal(t, 2, result.TotalNodes)
 			require.Equal(t, 1, result.TotalEdges)
 			require.Equal(t, "a.go::A", result.Nodes[0].ID)
 			require.Equal(t, 3, result.Nodes[0].Line)
-			require.Equal(t, []constellationEdge{{0, 1, 1}}, result.Edges)
+			require.Equal(t, []constellationEdge{{0, 1, 3}}, result.Edges)
 			tag := w.Header().Get("ETag")
 			require.NotEmpty(t, tag)
 			require.Equal(t, http.StatusNotModified, constellationRequest(h, "", "W/"+tag).Code)
@@ -60,6 +61,10 @@ func TestConstellationCacheAndScope(t *testing.T) {
 			require.Len(t, result.Nodes, 1)
 			require.Equal(t, "a.go", result.Nodes[0].ID)
 			require.Empty(t, result.Edges)
+			// Expire the entry so a mutation makes it stale despite the TTL.
+			oldTTL := graphPreviewTTL
+			graphPreviewTTL = 0
+			defer func() { graphPreviewTTL = oldTTL }()
 			g.AddNode(&graph.Node{ID: "a.go::C", Name: "C", Kind: graph.KindFunction, FilePath: "a.go", RepoPrefix: "a"})
 			// A concurrent build can return a complete older snapshot, never a 304.
 			h.graphPreview.build <- struct{}{}
@@ -92,7 +97,7 @@ func TestConstellationBoundsAndRanks(t *testing.T) {
 			g.AddEdge(&graph.Edge{From: fmt.Sprintf("n%04d", i), To: fmt.Sprintf("n%04d", (i+j)%1600), Kind: graph.EdgeCalls})
 		}
 	}
-	corpus, err := readGraphPreview(t.Context(), g, false)
+	corpus, err := readGraphPreview(t.Context(), g, store_sqlite.GraphPreviewScope{}, false)
 	require.NoError(t, err)
 	s := selectConstellation(t.Context(), corpus, nil, nil)
 	require.NoError(t, err)
@@ -113,7 +118,7 @@ func TestConstellationBoundsAndRanks(t *testing.T) {
 	require.Equal(t, s, s2)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = readGraphPreview(ctx, g, false)
+	_, err = readGraphPreview(ctx, g, store_sqlite.GraphPreviewScope{}, false)
 	require.ErrorIs(t, err, context.Canceled)
 }
 

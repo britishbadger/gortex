@@ -54,6 +54,7 @@ type Handler struct {
 	graph         graph.Store
 	repoSnapshot  repoSnapshotCache
 	graphPreview  graphPreviewCache
+	graphDumpSlot chan struct{}
 	version       string
 	logger        *zap.Logger
 	mux           *http.ServeMux
@@ -89,13 +90,14 @@ type Handler struct {
 // NewHandler creates an HTTP handler that dispatches to MCP tools.
 func NewHandler(mcpServer *mcpserver.MCPServer, g graph.Store, version string, logger *zap.Logger) *Handler {
 	h := &Handler{
-		mcpServer: mcpServer,
-		graph:     g,
-		version:   version,
-		logger:    logger,
-		mux:       http.NewServeMux(),
-		startTime: time.Now(),
-		activity:  newActivityBuffer(100),
+		mcpServer:     mcpServer,
+		graph:         g,
+		version:       version,
+		logger:        logger,
+		mux:           http.NewServeMux(),
+		startTime:     time.Now(),
+		activity:      newActivityBuffer(100),
+		graphDumpSlot: make(chan struct{}, 1),
 	}
 	h.registerRoutes()
 	return h
@@ -970,6 +972,14 @@ type GraphResponse struct {
 	View *BaseScopedRider `json:"view,omitempty"`
 }
 
+// graphDumpNodeLimit and graphDumpEdgeLimit cap a /v1/graph export. The handler
+// materializes every selected row and buffers the whole JSON document, so
+// beyond these sizes the bounded preview endpoints are the answer.
+const (
+	graphDumpNodeLimit = 200_000
+	graphDumpEdgeLimit = 1_000_000
+)
+
 func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 	project := strings.TrimSpace(r.URL.Query().Get("project"))
 	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
@@ -980,44 +990,139 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The widest read on the surface: every node and every edge, then the
-	// corpus-wide stats. Unleased, a retirement sweep could collect the
-	// generation between AllNodes and AllEdges and the response would
-	// splice two of them together. The pin holds generation zero (and the
-	// named repository's registered owner) until the payload is written,
-	// and the witness reports on the way out whether the corpus moved
-	// anyway — a lease protects lifetime, not bytes.
+	// This endpoint materializes every selected node and edge, encodes them as
+	// one JSON document in memory, and on a large store is a multi-GB
+	// allocation that stalls the whole daemon, so unscoped or oversized dumps
+	// are refused here: the bounded preview endpoints serve the UI, and small
+	// scoped exports still work.
+	if allowedPrefixes == nil {
+		WriteJSONError(w, http.StatusBadRequest, "Unscoped graph dumps are disabled on this server; use /v1/graph/constellation or /v1/graph/3d (optionally with repo=/kind= filters), or scope this endpoint with repo= or project=")
+		return
+	}
+	prefixes := make([]string, 0, len(allowedPrefixes))
+	for prefix := range allowedPrefixes {
+		prefixes = append(prefixes, prefix)
+	}
+	sort.Strings(prefixes)
+	if len(prefixes) > 256 {
+		WriteJSONError(w, http.StatusBadRequest, fmt.Sprintf("Graph export is limited to 256 repositories per request; this scope has %d", len(prefixes)))
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	// One dump at a time: two concurrent whole-read exports can jointly exceed
+	// the daemon's memory budget even when each is under the node cap. Acquired
+	// before any store work so a canceled request cannot start work at all.
+	select {
+	case h.graphDumpSlot <- struct{}{}:
+		defer func() { <-h.graphDumpSlot }()
+	case <-r.Context().Done():
+		return
+	default:
+		WriteJSONError(w, http.StatusServiceUnavailable, "Another graph export is running; retry shortly")
+		return
+	}
+	if est, ok := h.graph.(interface{ RepoMemoryEstimate(string) graph.RepoMemoryEstimate }); ok {
+		var nodes, edges int
+		for prefix := range allowedPrefixes {
+			est := est.RepoMemoryEstimate(prefix)
+			nodes += est.NodeCount
+			edges += est.EdgeCount
+		}
+		if nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
+			WriteJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Scoped graph dump is too large (%d nodes, %d edges; limits %d/%d); use /v1/graph/constellation or /v1/graph/3d with repo=/kind= filters", nodes, edges, graphDumpNodeLimit, graphDumpEdgeLimit))
+			return
+		}
+	}
+
+	// The pin holds generation zero (and the named repository's registered
+	// owner) until the payload is written, so a retirement sweep cannot collect
+	// a generation mid-read and splice two of them together — and the witness
+	// reports on the way out whether the corpus moved anyway: a lease protects
+	// lifetime, not bytes. The reads happen after the guard block.
+	if len(prefixes) == 0 {
+		// A configured but empty scope is a valid, empty export.
+		WriteJSON(w, http.StatusOK, GraphResponse{Nodes: []*graph.Node{}, Edges: []*graph.Edge{}, Stats: graph.GraphStats{}})
+		return
+	}
+
 	read := h.beginBaseRead(r, singleRepoPrefix(allowedPrefixes),
 		graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 	defer read.release()
 
-	nodes := h.graph.AllNodes()
-	edges := h.graph.AllEdges()
+	briefNodes := make([]*graph.Node, 0, 256)
+	filteredEdges := make([]*graph.Edge, 0, 1024)
+	if scoped, ok := h.graph.(graphScopedDumpReader); ok {
+		// Light repo-indexed reads from ONE transaction: no metadata decode, no
+		// whole-corpus walk, no splicing an intervening commit across the node
+		// and edge sides, and the request's context cancels both. (The scoped
+		// projection cursors deliberately page a whole generation in id order;
+		// they are built for frontier deltas, not for this.) The admission
+		// estimate ran before the transaction, so the caps are enforced again
+		// here, inside it: a commit between the two cannot smuggle the export
+		// past its limit.
+		overflow := false
+		err := scoped.ReadScopedGraphExport(r.Context(), prefixes,
+			func(n *graph.Node) bool {
+				if len(briefNodes) >= graphDumpNodeLimit {
+					overflow = true
+					return false
+				}
+				briefNodes = append(briefNodes, &graph.Node{
+					ID:         n.ID,
+					Kind:       n.Kind,
+					Name:       n.Name,
+					FilePath:   n.FilePath,
+					StartLine:  n.StartLine,
+					Language:   n.Language,
+					RepoPrefix: n.RepoPrefix,
+				})
+				return true
+			},
+			func(from, to string, kind graph.EdgeKind, filePath string, line int, confidence float64, confidenceLabel, origin, tier string, crossRepo bool) bool {
+				if len(filteredEdges) >= graphDumpEdgeLimit {
+					overflow = true
+					return false
+				}
+				filteredEdges = append(filteredEdges, &graph.Edge{From: from, To: to, Kind: kind, FilePath: filePath, Line: line, Confidence: confidence, ConfidenceLabel: confidenceLabel, Origin: origin, Tier: tier, CrossRepo: crossRepo})
+				return true
+			})
+		if err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			WriteJSONError(w, http.StatusInternalServerError, "Graph export read failed")
+			return
+		}
+		if overflow {
+			WriteJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Scoped graph dump exceeds the %d-node/%d-edge export limits; use /v1/graph/constellation or /v1/graph/3d with repo=/kind= filters", graphDumpNodeLimit, graphDumpEdgeLimit))
+			return
+		}
+	} else {
+		// A reader without scoped projections still reads everything and
+		// filters here; the size guard above bounds that to small stores.
+		nodes := h.graph.AllNodes()
+		edges := h.graph.AllEdges()
 
-	briefNodes := make([]*graph.Node, 0, len(nodes))
-	keptIDs := make(map[string]struct{}, len(nodes))
-	for _, n := range nodes {
-		if allowedPrefixes != nil {
+		briefNodes = make([]*graph.Node, 0, len(nodes))
+		keptIDs := make(map[string]struct{}, len(nodes))
+		for _, n := range nodes {
 			if _, ok := allowedPrefixes[n.RepoPrefix]; !ok {
 				continue
 			}
+			briefNodes = append(briefNodes, &graph.Node{
+				ID:         n.ID,
+				Kind:       n.Kind,
+				Name:       n.Name,
+				FilePath:   n.FilePath,
+				StartLine:  n.StartLine,
+				Language:   n.Language,
+				RepoPrefix: n.RepoPrefix,
+			})
+			keptIDs[n.ID] = struct{}{}
 		}
-		briefNodes = append(briefNodes, &graph.Node{
-			ID:         n.ID,
-			Kind:       n.Kind,
-			Name:       n.Name,
-			FilePath:   n.FilePath,
-			StartLine:  n.StartLine,
-			Language:   n.Language,
-			RepoPrefix: n.RepoPrefix,
-		})
-		keptIDs[n.ID] = struct{}{}
-	}
 
-	var filteredEdges []*graph.Edge
-	if allowedPrefixes == nil {
-		filteredEdges = edges
-	} else {
 		filteredEdges = make([]*graph.Edge, 0, len(edges))
 		for _, e := range edges {
 			if _, ok := keptIDs[e.From]; !ok {
@@ -1030,12 +1135,9 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// When unfiltered, report full graph stats; otherwise return zero
-	// stats — the UI can derive counts from the nodes/edges arrays.
+	// The scope was size-checked above; report zero stats — the UI derives
+	// counts from the arrays.
 	var stats graph.GraphStats
-	if allowedPrefixes == nil {
-		stats = h.graph.Stats()
-	}
 
 	WriteJSON(w, http.StatusOK, GraphResponse{
 		Nodes: briefNodes,
@@ -1043,6 +1145,13 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 		Stats: stats,
 		View:  read.close(),
 	})
+}
+
+// graphScopedDumpReader is the store's light scoped export surface: repo-
+// indexed summary node rows and endpoint edges, both context-aware and free of
+// row-metadata decode.
+type graphScopedDumpReader interface {
+	ReadScopedGraphExport(ctx context.Context, repos []string, nodeVisit func(*graph.Node) bool, edgeVisit func(from, to string, kind graph.EdgeKind, filePath string, line int, confidence float64, confidenceLabel, origin, tier string, crossRepo bool) bool) error
 }
 
 // singleRepoPrefix names the one repository a filtered read is about, so the

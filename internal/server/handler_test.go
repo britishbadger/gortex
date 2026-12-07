@@ -308,12 +308,37 @@ func TestV1GraphEndpoint_FullDump(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
+	// Unscoped dumps are refused: the handler materializes the whole corpus
+	// and buffers one JSON document, which stalls a large daemon.
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "constellation")
+}
+
+func TestV1GraphEndpoint_FullDumpSmallScoped(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{
+		ID: "test.go::Foo", Kind: graph.KindFunction,
+		Name: "Foo", FilePath: "test.go", Language: "go", RepoPrefix: "repo",
+	})
+	g.AddNode(&graph.Node{
+		ID: "test.go::Bar", Kind: graph.KindFunction,
+		Name: "Bar", FilePath: "test.go", Language: "go", RepoPrefix: "repo",
+	})
+	srv := mcpserver.NewMCPServer("gortex-test", "0.0.1-test",
+		mcpserver.WithToolCapabilities(false),
+	)
+	h := NewHandler(srv, g, "0.0.1-test", zap.NewNop())
+	req := httptest.NewRequest(http.MethodGet, "/v1/graph?repo=repo", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
 	assert.Equal(t, http.StatusOK, rec.Code)
 
 	var resp GraphResponse
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 	assert.Len(t, resp.Nodes, 2)
-	assert.Equal(t, 2, resp.Stats.TotalNodes)
+	// Scoped responses report zero stats; the UI derives counts.
+	assert.Zero(t, resp.Stats.TotalNodes)
 	// Heavy fields stripped.
 	for _, n := range resp.Nodes {
 		assert.Empty(t, n.QualName)

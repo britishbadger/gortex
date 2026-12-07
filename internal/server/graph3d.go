@@ -49,6 +49,9 @@ const (
 
 func buildGraph3D(ctx context.Context, corpus graphPreviewCorpus, repos map[string]struct{}, kinds map[string]bool) graph3DSnapshot {
 	result := graph3DSnapshot{Nodes: []graphPreviewNode{}, TotalNodes: len(corpus.nodes), TotalEdges: len(corpus.edges)}
+	if corpus.totalNodes > 0 {
+		result.TotalNodes = corpus.totalNodes
+	}
 	buckets := make(map[string][]int)
 	for i, n := range corpus.nodes {
 		if i%1024 == 0 && ctx.Err() != nil {
